@@ -1,0 +1,267 @@
+#!/usr/bin/python3
+"""idm-lite - minimal admin tool for the linux-idm identity server.
+
+Only the essentials: users (add, passwd, lock, unlock), groups (add, addmember,
+delmember) and host registration with an enrollment bundle. Passwords are checked
+against the policy's minimum length before being sent; the server then enforces
+the full policy (history, quality). Run as root on the identity server.
+"""
+import argparse
+import base64
+import configparser
+import getpass
+import os
+import secrets
+import string
+import sys
+
+import ldap
+import ldap.modlist
+import ldap.sasl
+from ldap.controls import RequestControl
+from ldap.dn import escape_dn_chars as esc
+
+CONF = os.environ.get("IDM_CONF", "/etc/idm/idm.conf")
+RELAX = RequestControl("1.3.6.1.4.1.4203.666.5.12", True)  # lets root clear pwdFailureTime
+
+
+class Fail(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ directory helpers
+def dn(kind, name, base):
+    return f"{'uid' if kind == 'people' else 'cn'}={esc(name)},ou={kind},{base}"
+
+
+def enc(values):
+    return [v.encode() for v in values]
+
+
+def get(l, d, attrs=None):
+    try:
+        return l.search_s(d, ldap.SCOPE_BASE, "(objectClass=*)", attrs)[0][1]
+    except ldap.NO_SUCH_OBJECT:
+        return None
+
+
+def need(l, d, what):
+    e = get(l, d, ["*", "+"])
+    if e is None:
+        raise Fail(f"no such {what}: {d.split(',')[0].split('=', 1)[1]}")
+    return e
+
+
+def next_id(l, base, attr, start):
+    used = {int(e[attr][0]) for _, e in l.search_s(base, ldap.SCOPE_ONELEVEL, f"({attr}=*)", [attr])}
+    n = start
+    while n in used:
+        n += 1
+    return n
+
+
+# ------------------------------------------------------------------ passwords
+def random_pw(length):
+    chars = string.ascii_letters + string.digits
+    while True:
+        pw = "".join(secrets.choice(chars) for _ in range(length))
+        if any(c.islower() for c in pw) and any(c.isupper() for c in pw) and any(c.isdigit() for c in pw):
+            return pw
+
+
+def min_length(l, base):
+    e = get(l, f"cn=default,ou=policies,{base}", ["pwdMinLength"]) or {}
+    v = {k.lower(): v for k, v in e.items()}.get("pwdminlength")
+    return int(v[0]) if v else 0
+
+
+def choose_password(l, base, ask):
+    """Generate a temporary password, or (with -p) read one and validate it."""
+    if not ask:
+        return random_pw(16), True
+    if sys.stdin.isatty():
+        pw = getpass.getpass("New password: ")
+        if pw != getpass.getpass("Retype password: "):
+            raise Fail("passwords do not match")
+    else:
+        pw = sys.stdin.readline().rstrip("\n")
+    minimum = min_length(l, base)
+    if len(pw) < minimum:
+        raise Fail(f"password is {len(pw)} characters; the policy requires at least {minimum}")
+    return pw, False
+
+
+def set_password(l, d, pw):
+    try:
+        l.passwd_s(d, None, pw)  # server hashes it and applies the full policy
+    except ldap.CONSTRAINT_VIOLATION as e:
+        raise Fail("password rejected by the server: " + e.args[0].get("info", "policy violation"))
+
+
+# ------------------------------------------------------------------ users
+def user_add(l, c, a):
+    base, d = c["base"], dn("people", a.username, c["base"])
+    if get(l, d, ["1.1"]) is not None:
+        raise Fail(f"user {a.username} already exists")
+    pw, generated = choose_password(l, base, a.password)
+    gid = need(l, dn("groups", c["primary_group"], base), "group")["gidNumber"][0].decode()
+    uidn = next_id(l, f"ou=people,{base}", "uidNumber", int(c["uid_min"]))
+    attrs = {
+        # shadowAccount + ldapPublicKey keep entries compatible with the full idm tool
+        "objectClass": ["inetOrgPerson", "posixAccount", "shadowAccount", "ldapPublicKey"],
+        "uid": [a.username], "cn": [a.username], "sn": [a.username],
+        "uidNumber": [str(uidn)], "gidNumber": [gid],
+        "homeDirectory": [f"/home/{a.username}"], "loginShell": [c["default_shell"]],
+    }
+    l.add_s(d, ldap.modlist.addModlist({k: enc(v) for k, v in attrs.items()}))
+    try:
+        set_password(l, d, pw)
+    except Fail:
+        l.delete_s(d)
+        raise
+    for g in filter(None, (a.groups or "").split(",")):
+        members(l, c, g, [a.username], add=True)
+    print(f"Created {a.username} (uidNumber {uidn}); password must be changed at first login.")
+    if generated:
+        print(f"Temporary password: {pw}")
+
+
+def user_passwd(l, c, a):
+    d = dn("people", a.username, c["base"])
+    need(l, d, "user")
+    pw, generated = choose_password(l, c["base"], a.password)
+    set_password(l, d, pw)
+    print(f"Password for {a.username} set; it must be changed at next login.")
+    if generated:
+        print(f"Temporary password: {pw}")
+
+
+def user_lock(l, c, a):
+    d = dn("people", a.username, c["base"])
+    need(l, d, "user")
+    l.modify_s(d, [(ldap.MOD_REPLACE, "pwdAccountLockedTime", [b"000001010000Z"])])
+    print(f"Locked {a.username} on all hosts.")
+
+
+def user_unlock(l, c, a):
+    d = dn("people", a.username, c["base"])
+    e = need(l, d, "user")
+    if "pwdAccountLockedTime" in e:
+        l.modify_s(d, [(ldap.MOD_DELETE, "pwdAccountLockedTime", None)])
+    if "pwdFailureTime" in (get(l, d, ["pwdFailureTime"]) or {}):
+        l.modify_ext_s(d, [(ldap.MOD_DELETE, "pwdFailureTime", None)], serverctrls=[RELAX])
+    print(f"Unlocked {a.username}.")
+
+
+# ------------------------------------------------------------------ groups
+def members(l, c, group, uids, add):
+    base = c["base"]
+    g = dn("groups", group, base)
+    current = {m.decode().lower(): m.decode() for m in need(l, g, "group").get("member", [])}
+    nobody = f"cn=nobody,{base}"  # groupOfNames needs >= 1 member
+    targets = []
+    for u in uids:
+        need(l, dn("people", u, base), "user")
+        targets.append(dn("people", u, base))
+    mods = []
+    if add:
+        new = [t for t in targets if t.lower() not in current]
+        if new:
+            mods.append((ldap.MOD_ADD, "member", enc(new)))
+            if nobody.lower() in current:
+                mods.append((ldap.MOD_DELETE, "member", enc([nobody])))
+    else:
+        gone = [current[t.lower()] for t in targets if t.lower() in current]
+        if gone and len(gone) == len(current):
+            mods.append((ldap.MOD_ADD, "member", enc([nobody])))
+        if gone:
+            mods.append((ldap.MOD_DELETE, "member", enc(gone)))
+    if mods:
+        l.modify_s(g, mods)
+    print(f"{'Added' if add else 'Removed'} {', '.join(uids)} {'to' if add else 'from'} {group}.")
+
+
+def group_add(l, c, name, desc=None):
+    d = dn("groups", name, c["base"])
+    if get(l, d, ["1.1"]) is not None:
+        raise Fail(f"group {name} already exists")
+    gidn = next_id(l, f"ou=groups,{c['base']}", "gidNumber", int(c["gid_min"]))
+    attrs = {"objectClass": ["groupOfNames", "posixGroup"], "cn": [name],
+             "gidNumber": [str(gidn)], "member": [f"cn=nobody,{c['base']}"]}
+    if desc:
+        attrs["description"] = [desc]
+    l.add_s(d, ldap.modlist.addModlist({k: enc(v) for k, v in attrs.items()}))
+    print(f"Created group {name} (gidNumber {gidn}).")
+
+
+# ------------------------------------------------------------------ hosts
+def host_add(l, c, a):
+    base, host, hg = c["base"], a.name.lower(), a.hostgroup.lower()
+    d = dn("hosts", host, base)
+    if get(l, d, ["1.1"]) is not None:
+        raise Fail(f"host {host} already exists")
+    if get(l, dn("groups", f"access-{hg}", base), ["1.1"]) is None:
+        group_add(l, c, f"access-{hg}", f"May log in to hosts in hostgroup '{hg}'")
+    pw = random_pw(32)
+    attrs = {"objectClass": ["device", "simpleSecurityObject"], "cn": [host], "ou": [hg],
+             "userPassword": [pw], "pwdPolicySubentry": [f"cn=hosts,ou=policies,{base}"]}
+    l.add_s(d, ldap.modlist.addModlist({k: enc(v) for k, v in attrs.items()}))
+    ca = base64.b64encode(open(c["ca_cert"], "rb").read()).decode()
+    path = a.out or os.path.join(c["enroll_dir"], f"{host}.enroll")
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(f"# idm enrollment bundle for '{host}' - contains a secret, delete after use\n"
+                f"IDM_DOMAIN='{c['domain']}'\nIDM_URI='{c['uri']}'\nIDM_BASE='{base}'\n"
+                f"IDM_HOST='{host}'\nIDM_HOSTGROUP='{hg}'\nIDM_BIND_DN='{d}'\n"
+                f"IDM_BIND_PW='{pw}'\nIDM_CA_B64='{ca}'\n")
+    print(f"Registered {host} in hostgroup '{hg}'; members of access-{hg} or admins may log in.")
+    print(f"Enrollment bundle: {path}")
+
+
+# ------------------------------------------------------------------ command line
+def main():
+    p = argparse.ArgumentParser(prog="idm-lite", description="Minimal linux-idm admin tool.")
+    sub = p.add_subparsers(dest="area", required=True)
+
+    u = sub.add_parser("user").add_subparsers(dest="cmd", required=True)
+    x = u.add_parser("add", help="create a user")
+    x.add_argument("username"); x.add_argument("--groups", help="comma-separated")
+    x.add_argument("-p", "--password", action="store_true", help="enter a password instead of generating one")
+    x.set_defaults(fn=user_add)
+    x = u.add_parser("passwd", help="reset a password (user must change it at next login)")
+    x.add_argument("username"); x.add_argument("-p", "--password", action="store_true")
+    x.set_defaults(fn=user_passwd)
+    for name, fn in (("lock", user_lock), ("unlock", user_unlock)):
+        x = u.add_parser(name); x.add_argument("username"); x.set_defaults(fn=fn)
+
+    g = sub.add_parser("group").add_subparsers(dest="cmd", required=True)
+    x = g.add_parser("add"); x.add_argument("name")
+    x.set_defaults(fn=lambda l, c, a: group_add(l, c, a.name))
+    for name, flag in (("addmember", True), ("delmember", False)):
+        x = g.add_parser(name); x.add_argument("group"); x.add_argument("users", nargs="+")
+        x.set_defaults(fn=lambda l, c, a, flag=flag: members(l, c, a.group, a.users, flag))
+
+    h = sub.add_parser("host").add_subparsers(dest="cmd", required=True)
+    x = h.add_parser("add", help="register a host and write its enrollment bundle")
+    x.add_argument("name"); x.add_argument("--hostgroup", required=True); x.add_argument("--out")
+    x.set_defaults(fn=host_add)
+
+    a = p.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("idm-lite: run as root on the identity server")
+    cp = configparser.ConfigParser()
+    if not cp.read(CONF):
+        sys.exit(f"idm-lite: {CONF} not found - run setup-server.sh first")
+    c = cp["idm"]
+    try:
+        l = ldap.initialize(c.get("local_uri", "ldapi:///"))
+        l.sasl_interactive_bind_s("", ldap.sasl.external())
+        a.fn(l, c, a)
+    except Fail as e:
+        sys.exit(f"idm-lite: {e}")
+    except ldap.LDAPError as e:
+        info = e.args[0] if e.args and isinstance(e.args[0], dict) else {}
+        sys.exit(f"idm-lite: LDAP error: {info.get('desc', e)} {info.get('info', '')}".rstrip())
+
+
+if __name__ == "__main__":
+    main()

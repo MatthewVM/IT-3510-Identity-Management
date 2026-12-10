@@ -1,0 +1,710 @@
+#!/usr/bin/python3
+"""idm - manage the central identity server (users, groups, hosts, sudo, policy).
+
+Run as root on the identity server. Talks to slapd over the local ldapi:/// socket
+using SASL EXTERNAL, so no admin password is stored anywhere.
+"""
+import argparse
+import base64
+import configparser
+import datetime as dt
+import hashlib
+import os
+import re
+import secrets
+import string
+import subprocess
+import sys
+
+try:
+    import ldap
+    import ldap.modlist
+    from ldap.dn import escape_dn_chars as esc_dn
+    from ldap.filter import escape_filter_chars as esc_f
+    import ldap.sasl
+    import ldap.controls
+    from ldap.extop.passwd import PasswordModifyResponse  # noqa: F401  (ensures exop support)
+except ImportError:
+    sys.exit("idm: python3-ldap is required (apt install python3-ldap)")
+
+CONF_FILE = os.environ.get("IDM_CONF", "/etc/idm/idm.conf")
+NAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+PERMANENT_LOCK = b"000001010000Z"  # ppolicy: locked until an admin unlocks
+
+
+class IdmError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- helpers
+def b(v):
+    return v.encode() if isinstance(v, str) else v
+
+
+def s(v):
+    return v.decode() if isinstance(v, bytes) else v
+
+
+def gen_password(length=16):
+    alphabet = string.ascii_letters + string.digits
+    while True:
+        pw = "".join(secrets.choice(alphabet) for _ in range(length))
+        if any(c.islower() for c in pw) and any(c.isupper() for c in pw) and any(c.isdigit() for c in pw):
+            return pw
+
+
+def read_password(args, length=16):
+    if getattr(args, "password_stdin", False):
+        pw = sys.stdin.readline().rstrip("\n")
+        if not pw:
+            raise IdmError("empty password on stdin")
+        return pw, False
+    return gen_password(length), True
+
+
+def ssh_fingerprint(key):
+    parts = key.split()
+    try:
+        blob = base64.b64decode(parts[1])
+    except Exception:
+        return "?"
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def valid_ssh_key(key):
+    parts = key.split()
+    if len(parts) < 2 or not re.match(r"^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+)$", parts[0]):
+        return False
+    try:
+        base64.b64decode(parts[1], validate=True)
+    except Exception:
+        return False
+    return True
+
+
+def load_keys(arg):
+    """Accept a key string, a file path, or '-' for stdin. Returns list of keys."""
+    if arg == "-":
+        text = sys.stdin.read()
+    elif os.path.isfile(arg):
+        text = open(arg).read()
+    else:
+        text = arg
+    keys = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+    for k in keys:
+        if not valid_ssh_key(k):
+            raise IdmError(f"not a valid OpenSSH public key: {k[:40]}...")
+    if not keys:
+        raise IdmError("no SSH public key found")
+    return keys
+
+
+def parse_date(text):
+    try:
+        return dt.date.fromisoformat(text)
+    except ValueError:
+        raise IdmError(f"bad date '{text}', use YYYY-MM-DD")
+
+
+def gtime_to_str(v):
+    v = s(v)
+    if v == "000001010000Z":
+        return "permanently (admin lock)"
+    try:
+        t = dt.datetime.strptime(v[:14], "%Y%m%d%H%M%S").replace(tzinfo=dt.timezone.utc)
+        return t.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    except ValueError:
+        return v
+
+
+def table(rows, headers):
+    rows = [[str(c) for c in r] for r in rows]
+    widths = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
+    print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+    print("  ".join("-" * w for w in widths))
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)))
+
+
+# --------------------------------------------------------------------------- directory
+class Directory:
+    def __init__(self, conf):
+        self.c = conf
+        self.base = conf["base"]
+        self.people = f"ou=people,{self.base}"
+        self.groups = f"ou=groups,{self.base}"
+        self.hosts = f"ou=hosts,{self.base}"
+        self.sudoers = f"ou=sudoers,{self.base}"
+        self.policies = f"ou=policies,{self.base}"
+        self.nobody = f"cn=nobody,{self.base}"
+        try:
+            self.l = ldap.initialize(conf.get("local_uri", "ldapi:///"))
+            self.l.sasl_interactive_bind_s("", ldap.sasl.external())
+        except ldap.LDAPError as e:
+            raise IdmError(f"cannot connect to slapd over ldapi:/// as root: {e}")
+
+    # -- dn builders
+    def user_dn(self, uid):
+        return f"uid={esc_dn(uid)},{self.people}"
+
+    def group_dn(self, cn):
+        return f"cn={esc_dn(cn)},{self.groups}"
+
+    def host_dn(self, cn):
+        return f"cn={esc_dn(cn)},{self.hosts}"
+
+    def sudo_dn(self, cn):
+        return f"cn={esc_dn(cn)},{self.sudoers}"
+
+    # -- generic
+    def search(self, base, flt="(objectClass=*)", attrs=None, scope=ldap.SCOPE_ONELEVEL):
+        try:
+            return self.l.search_s(base, scope, flt, attrs)
+        except ldap.NO_SUCH_OBJECT:
+            return []
+
+    def get(self, dn, attrs=None):
+        try:
+            r = self.l.search_s(dn, ldap.SCOPE_BASE, "(objectClass=*)", attrs)
+            return r[0][1] if r else None
+        except ldap.NO_SUCH_OBJECT:
+            return None
+
+    def exists(self, dn):
+        return self.get(dn, ["1.1"]) is not None
+
+    def add(self, dn, attrs):
+        self.l.add_s(dn, ldap.modlist.addModlist({k: [b(x) for x in v] for k, v in attrs.items()}))
+
+    def modify(self, dn, mods):
+        self.l.modify_s(dn, [(op, a, None if v is None else [b(x) for x in v]) for op, a, v in mods])
+
+    def next_id(self, base, attr, minimum):
+        used = {int(e[attr][0]) for _, e in self.search(base, f"({attr}=*)", [attr]) if attr in e}
+        n = minimum
+        while n in used:
+            n += 1
+        return n
+
+    def set_password(self, dn, pw):
+        try:
+            self.l.passwd_s(dn, None, pw)
+        except ldap.CONSTRAINT_VIOLATION as e:
+            info = e.args[0].get("info", "") if e.args else ""
+            raise IdmError(f"password rejected by policy: {info or 'too short / reused'}")
+
+    # -- users
+    def require_user(self, uid):
+        e = self.get(self.user_dn(uid), ["*", "+"])
+        if e is None:
+            raise IdmError(f"no such user: {uid}")
+        return e
+
+    def require_group(self, cn):
+        e = self.get(self.group_dn(cn), ["*", "+"])
+        if e is None:
+            raise IdmError(f"no such group: {cn}")
+        return e
+
+    def add_members(self, group, uids):
+        e = self.require_group(group)
+        current = {s(m).lower() for m in e.get("member", [])}
+        new = []
+        for uid in uids:
+            self.require_user(uid)
+            dn = self.user_dn(uid)
+            if dn.lower() not in current:
+                new.append(dn)
+        mods = []
+        if new:
+            mods.append((ldap.MOD_ADD, "member", new))
+        if self.nobody.lower() in current and new:
+            mods.append((ldap.MOD_DELETE, "member", [self.nobody]))
+        if mods:
+            self.modify(self.group_dn(group), mods)
+        return len(new)
+
+    def remove_members(self, group, uids):
+        e = self.require_group(group)
+        current = {s(m).lower(): s(m) for m in e.get("member", [])}
+        drop = [current[self.user_dn(u).lower()] for u in uids if self.user_dn(u).lower() in current]
+        if not drop:
+            return 0
+        mods = []
+        remaining = set(current) - {d.lower() for d in drop}
+        if not remaining:  # groupOfNames needs at least one member
+            mods.append((ldap.MOD_ADD, "member", [self.nobody]))
+        mods.append((ldap.MOD_DELETE, "member", drop))
+        self.modify(self.group_dn(group), mods)
+        return len(drop)
+
+
+# --------------------------------------------------------------------------- commands: users
+def user_add(d, a):
+    uid = a.username
+    if not NAME_RE.match(uid):
+        raise IdmError("username must match [a-z_][a-z0-9_.-]{0,31}")
+    if d.exists(d.user_dn(uid)):
+        raise IdmError(f"user {uid} already exists")
+    groups = [g for g in (a.groups or "").split(",") if g]
+    for g in groups:
+        d.require_group(g)
+    keys = load_keys(a.ssh_key) if a.ssh_key else []
+    prim = d.require_group(d.c["primary_group"])
+    uidn = a.uid or d.next_id(d.people, "uidNumber", int(d.c["uid_min"]))
+    if d.search(d.people, f"(uidNumber={uidn})", ["1.1"]):
+        raise IdmError(f"uidNumber {uidn} is already in use")
+    first, last = a.first or uid, a.last or uid
+    attrs = {
+        "objectClass": ["inetOrgPerson", "posixAccount", "shadowAccount", "ldapPublicKey"],
+        "uid": [uid],
+        "cn": [f"{first} {last}"],
+        "givenName": [first],
+        "sn": [last],
+        "uidNumber": [str(uidn)],
+        "gidNumber": [s(prim["gidNumber"][0])],
+        "homeDirectory": [a.home or f"/home/{uid}"],
+        "loginShell": [a.shell or d.c["default_shell"]],
+        "gecos": [f"{first} {last}"],
+    }
+    if a.email:
+        attrs["mail"] = [a.email]
+    if keys:
+        attrs["sshPublicKey"] = keys
+    if a.expires:
+        attrs["shadowExpire"] = [str((parse_date(a.expires) - dt.date(1970, 1, 1)).days)]
+    d.add(d.user_dn(uid), attrs)
+    try:
+        pw, generated = read_password(a)
+        d.set_password(d.user_dn(uid), pw)
+    except Exception:
+        d.l.delete_s(d.user_dn(uid))
+        raise
+    for g in groups:
+        d.add_members(g, [uid])
+    print(f"Created user {uid} (uidNumber {uidn}).")
+    if generated:
+        print(f"Temporary password: {pw}")
+    print("The user must choose a new password at first login.")
+
+
+def user_list(d, a):
+    rows = []
+    for _, e in sorted(d.search(d.people, "(objectClass=posixAccount)", ["*", "+"]), key=lambda x: s(x[1]["uid"][0])):
+        status = "locked" if "pwdAccountLockedTime" in e else "active"
+        if "shadowExpire" in e:
+            exp = dt.date(1970, 1, 1) + dt.timedelta(days=int(e["shadowExpire"][0]))
+            if exp <= dt.date.today():
+                status = "expired"
+        rows.append([s(e["uid"][0]), s(e["uidNumber"][0]), s(e["cn"][0]), status,
+                     ",".join(s(g).split(",")[0][3:] for g in e.get("memberOf", []))])
+    table(rows, ["USER", "UID", "NAME", "STATUS", "GROUPS"])
+
+
+def user_show(d, a):
+    e = d.require_user(a.username)
+    pr = lambda k, v: print(f"  {k:<18} {v}")
+    print(f"User {s(e['uid'][0])}")
+    pr("Name", s(e["cn"][0]))
+    pr("UID / GID", f"{s(e['uidNumber'][0])} / {s(e['gidNumber'][0])}")
+    pr("Home", s(e["homeDirectory"][0]))
+    pr("Shell", s(e.get("loginShell", [b"-"])[0]))
+    if "mail" in e:
+        pr("Email", s(e["mail"][0]))
+    pr("Groups", ", ".join(s(g).split(",")[0][3:] for g in e.get("memberOf", [])) or "-")
+    if "shadowExpire" in e:
+        pr("Account expires", dt.date(1970, 1, 1) + dt.timedelta(days=int(e["shadowExpire"][0])))
+    pr("Locked", gtime_to_str(e["pwdAccountLockedTime"][0]) if "pwdAccountLockedTime" in e else "no")
+    pr("Failed logins", len(e.get("pwdFailureTime", [])))
+    pr("Password changed", gtime_to_str(e["pwdChangedTime"][0]) if "pwdChangedTime" in e else "never")
+    pr("Must change pw", "yes" if s(e.get("pwdReset", [b"FALSE"])[0]) == "TRUE" else "no")
+    keys = [s(k) for k in e.get("sshPublicKey", [])]
+    pr("SSH keys", len(keys))
+    for i, k in enumerate(keys, 1):
+        print(f"    [{i}] {k.split()[0]} {ssh_fingerprint(k)} {' '.join(k.split()[2:])}")
+
+
+def user_mod(d, a):
+    e = d.require_user(a.username)
+    dn, mods = d.user_dn(a.username), []
+    if a.shell:
+        mods.append((ldap.MOD_REPLACE, "loginShell", [a.shell]))
+    if a.email:
+        mods.append((ldap.MOD_REPLACE, "mail", [a.email]))
+    if a.first or a.last:
+        first = a.first or s(e["givenName"][0])
+        last = a.last or s(e["sn"][0])
+        mods += [(ldap.MOD_REPLACE, "givenName", [first]), (ldap.MOD_REPLACE, "sn", [last]),
+                 (ldap.MOD_REPLACE, "cn", [f"{first} {last}"]), (ldap.MOD_REPLACE, "gecos", [f"{first} {last}"])]
+    if a.expires:
+        mods.append((ldap.MOD_REPLACE, "shadowExpire", [str((parse_date(a.expires) - dt.date(1970, 1, 1)).days)]))
+    if a.no_expire and "shadowExpire" in e:
+        mods.append((ldap.MOD_DELETE, "shadowExpire", None))
+    if not mods:
+        raise IdmError("nothing to change")
+    d.modify(dn, mods)
+    print(f"Updated user {a.username}.")
+
+
+def user_del(d, a):
+    d.require_user(a.username)
+    if not a.yes:
+        if input(f"Delete user {a.username}? Their files on hosts are not touched. [y/N] ").lower() != "y":
+            print("Aborted.")
+            return
+    for gdn, _ in d.search(d.groups, f"(member={esc_f(d.user_dn(a.username))})", ["1.1"]):
+        d.remove_members(s(gdn).split(",")[0][3:], [a.username])
+    d.l.delete_s(d.user_dn(a.username))
+    print(f"Deleted user {a.username}.")
+
+
+def user_passwd(d, a):
+    d.require_user(a.username)
+    pw, generated = read_password(a)
+    d.set_password(d.user_dn(a.username), pw)
+    print(f"Password for {a.username} reset; they must change it at next login.")
+    if generated:
+        print(f"Temporary password: {pw}")
+
+
+def user_lock(d, a):
+    d.require_user(a.username)
+    d.modify(d.user_dn(a.username), [(ldap.MOD_REPLACE, "pwdAccountLockedTime", [PERMANENT_LOCK])])
+    print(f"Locked {a.username}: password and SSH-key logins are refused on all hosts.")
+
+
+def user_unlock(d, a):
+    e = d.require_user(a.username)
+    dn = d.user_dn(a.username)
+    if "pwdAccountLockedTime" in e:
+        d.modify(dn, [(ldap.MOD_DELETE, "pwdAccountLockedTime", None)])
+    if "pwdFailureTime" in d.get(dn, ["pwdFailureTime"]):
+        # server-managed attribute: clearing it needs the "relax rules" control
+        relax = ldap.controls.RequestControl("1.3.6.1.4.1.4203.666.5.12", True)
+        d.l.modify_ext_s(dn, [(ldap.MOD_DELETE, "pwdFailureTime", None)], serverctrls=[relax])
+    print(f"Unlocked {a.username}.")
+
+
+def sshkey_add(d, a):
+    e = d.require_user(a.username)
+    have = {s(k).split()[1] for k in e.get("sshPublicKey", [])}
+    new = [k for k in load_keys(a.key) if k.split()[1] not in have]
+    if new:
+        d.modify(d.user_dn(a.username), [(ldap.MOD_ADD, "sshPublicKey", new)])
+    print(f"Added {len(new)} key(s) to {a.username}.")
+
+
+def sshkey_list(d, a):
+    e = d.require_user(a.username)
+    rows = [[i, s(k).split()[0], ssh_fingerprint(s(k)), " ".join(s(k).split()[2:])]
+            for i, k in enumerate(e.get("sshPublicKey", []), 1)]
+    table(rows, ["#", "TYPE", "FINGERPRINT", "COMMENT"])
+
+
+def sshkey_del(d, a):
+    e = d.require_user(a.username)
+    keys = [s(k) for k in e.get("sshPublicKey", [])]
+    if not 1 <= a.index <= len(keys):
+        raise IdmError(f"{a.username} has {len(keys)} key(s); see 'idm user sshkey list {a.username}'")
+    d.modify(d.user_dn(a.username), [(ldap.MOD_DELETE, "sshPublicKey", [keys[a.index - 1]])])
+    print(f"Removed key {a.index} from {a.username}.")
+
+
+# --------------------------------------------------------------------------- commands: groups
+def group_add(d, a):
+    if not NAME_RE.match(a.name):
+        raise IdmError("group name must match [a-z_][a-z0-9_.-]{0,31}")
+    if d.exists(d.group_dn(a.name)):
+        raise IdmError(f"group {a.name} already exists")
+    gidn = a.gid or d.next_id(d.groups, "gidNumber", int(d.c["gid_min"]))
+    attrs = {"objectClass": ["groupOfNames", "posixGroup"], "cn": [a.name],
+             "gidNumber": [str(gidn)], "member": [d.nobody]}
+    if a.desc:
+        attrs["description"] = [a.desc]
+    d.add(d.group_dn(a.name), attrs)
+    print(f"Created group {a.name} (gidNumber {gidn}).")
+
+
+def group_list(d, a):
+    rows = []
+    for _, e in sorted(d.search(d.groups, "(objectClass=posixGroup)"), key=lambda x: s(x[1]["cn"][0])):
+        members = [m for m in e.get("member", []) if s(m).lower() != d.nobody.lower()]
+        rows.append([s(e["cn"][0]), s(e["gidNumber"][0]), len(members), s(e.get("description", [b""])[0])])
+    table(rows, ["GROUP", "GID", "MEMBERS", "DESCRIPTION"])
+
+
+def group_show(d, a):
+    e = d.require_group(a.name)
+    members = sorted(s(m).split(",")[0].split("=", 1)[1] for m in e.get("member", [])
+                     if s(m).lower() != d.nobody.lower())
+    print(f"Group {a.name} (gidNumber {s(e['gidNumber'][0])})")
+    if "description" in e:
+        print(f"  {s(e['description'][0])}")
+    print(f"  Members: {', '.join(members) or '-'}")
+
+
+def group_del(d, a):
+    d.require_group(a.name)
+    if a.name in (d.c["primary_group"], "admins"):
+        raise IdmError(f"refusing to delete built-in group {a.name}")
+    d.l.delete_s(d.group_dn(a.name))
+    print(f"Deleted group {a.name}.")
+
+
+def group_addmember(d, a):
+    n = d.add_members(a.group, a.users)
+    print(f"Added {n} member(s) to {a.group}.")
+
+
+def group_delmember(d, a):
+    n = d.remove_members(a.group, a.users)
+    print(f"Removed {n} member(s) from {a.group}.")
+
+
+# --------------------------------------------------------------------------- commands: hosts
+def write_bundle(d, host, hostgroup, pw, out):
+    ca = open(d.c["ca_cert"], "rb").read()
+    path = out or os.path.join(d.c["enroll_dir"], f"{host}.enroll")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"""# idm enrollment bundle for host '{host}'
+# Contains this host's directory credential: copy it securely (scp), delete after enrolling.
+IDM_DOMAIN='{d.c["domain"]}'
+IDM_URI='{d.c["uri"]}'
+IDM_BASE='{d.base}'
+IDM_HOST='{host}'
+IDM_HOSTGROUP='{hostgroup}'
+IDM_BIND_DN='{d.host_dn(host)}'
+IDM_BIND_PW='{pw}'
+IDM_CA_B64='{base64.b64encode(ca).decode()}'
+""")
+    return path
+
+
+def host_add(d, a):
+    host, hg = a.name.lower(), a.hostgroup.lower()
+    if not HOST_RE.match(host) or not HOST_RE.match(hg):
+        raise IdmError("host and hostgroup names must be lowercase letters, digits and '-'")
+    if d.exists(d.host_dn(host)):
+        raise IdmError(f"host {host} already exists (use 'idm host rekey {host}' for a new bundle)")
+    access = f"access-{hg}"
+    if not d.exists(d.group_dn(access)):
+        group_add(d, argparse.Namespace(name=access, gid=None, desc=f"May log in to hosts in hostgroup '{hg}'"))
+    pw = gen_password(32)
+    d.add(d.host_dn(host), {
+        "objectClass": ["device", "simpleSecurityObject"], "cn": [host], "ou": [hg],
+        "description": [f"Enrolled host, hostgroup {hg}"], "userPassword": [pw],
+        "pwdPolicySubentry": [f"cn=hosts,{d.policies}"],
+    })
+    path = write_bundle(d, host, hg, pw, a.out)
+    print(f"Registered host {host} in hostgroup '{hg}'.")
+    print(f"Users need to be in '{access}' (or 'admins') to log in there.")
+    print(f"Enrollment bundle: {path}")
+    print(f"Copy it and idm-enroll.sh to {host}, then run there:  sudo ./idm-enroll.sh {os.path.basename(path)}")
+
+
+def host_rekey(d, a):
+    e = d.get(d.host_dn(a.name), ["ou"])
+    if e is None:
+        raise IdmError(f"no such host: {a.name}")
+    pw = gen_password(32)
+    d.set_password(d.host_dn(a.name), pw)
+    path = write_bundle(d, a.name, s(e["ou"][0]), pw, a.out)
+    print(f"New credential issued for {a.name}; the old one no longer works.")
+    print(f"Enrollment bundle: {path}  (re-run idm-enroll.sh on the host)")
+
+
+def host_list(d, a):
+    rows = [[s(e["cn"][0]), s(e.get("ou", [b"-"])[0]), f"access-{s(e.get('ou', [b'-'])[0])}"]
+            for _, e in sorted(d.search(d.hosts, "(objectClass=device)"), key=lambda x: s(x[1]["cn"][0]))]
+    table(rows, ["HOST", "HOSTGROUP", "ACCESS GROUP"])
+
+
+def host_del(d, a):
+    if not d.exists(d.host_dn(a.name)):
+        raise IdmError(f"no such host: {a.name}")
+    d.l.delete_s(d.host_dn(a.name))
+    print(f"Removed host {a.name}; it can no longer query the directory.")
+
+
+# --------------------------------------------------------------------------- commands: sudo
+def sudo_add(d, a):
+    if not NAME_RE.match(a.name):
+        raise IdmError("rule name must match [a-z_][a-z0-9_.-]{0,31}")
+    if d.exists(d.sudo_dn(a.name)):
+        raise IdmError(f"sudo rule {a.name} already exists")
+    for who in a.who:
+        if who.startswith("%"):
+            d.require_group(who[1:])
+        else:
+            d.require_user(who)
+    attrs = {"objectClass": ["sudoRole"], "cn": [a.name], "sudoUser": a.who,
+             "sudoHost": a.host or ["ALL"], "sudoCommand": a.command,
+             "sudoRunAsUser": [a.runas], "sudoOrder": [str(a.order)]}
+    if a.nopasswd:
+        attrs["sudoOption"] = ["!authenticate"]
+    if a.desc:
+        attrs["description"] = [a.desc]
+    d.add(d.sudo_dn(a.name), attrs)
+    print(f"Created sudo rule {a.name}.")
+
+
+def sudo_list(d, a):
+    rows = []
+    for _, e in sorted(d.search(d.sudoers, "(objectClass=sudoRole)"), key=lambda x: int(x[1].get("sudoOrder", [b"0"])[0])):
+        j = lambda k: ",".join(s(v) for v in e.get(k, [])) or "-"
+        rows.append([s(e["cn"][0]), j("sudoUser"), j("sudoHost"), j("sudoRunAsUser"), j("sudoCommand"), j("sudoOption")])
+    table(rows, ["RULE", "WHO", "HOSTS", "RUNAS", "COMMANDS", "OPTIONS"])
+
+
+def sudo_del(d, a):
+    if not d.exists(d.sudo_dn(a.name)):
+        raise IdmError(f"no such sudo rule: {a.name}")
+    d.l.delete_s(d.sudo_dn(a.name))
+    print(f"Deleted sudo rule {a.name}.")
+
+
+# --------------------------------------------------------------------------- commands: policy
+POLICY_KEYS = {
+    "min-length": ("pwdMinLength", "minimum password length"),
+    "history": ("pwdInHistory", "previous passwords that cannot be reused"),
+    "max-age-days": ("pwdMaxAge", "days until a password expires (0 = never)"),
+    "warn-days": ("pwdExpireWarning", "days of warning before expiry"),
+    "grace-logins": ("pwdGraceAuthnLimit", "logins allowed after expiry"),
+    "max-failures": ("pwdMaxFailure", "failed attempts before lockout (0 = no lockout)"),
+    "lockout-minutes": ("pwdLockoutDuration", "minutes an account stays locked (0 = until admin unlocks)"),
+    "failure-window-minutes": ("pwdFailureCountInterval", "window in which failures are counted"),
+}
+SCALE = {"max-age-days": 86400, "warn-days": 86400, "lockout-minutes": 60, "failure-window-minutes": 60}
+
+
+def policy_show(d, a):
+    e = {k.lower(): v for k, v in d.get(f"cn=default,{d.policies}").items()}
+    for key, (attr, desc) in POLICY_KEYS.items():
+        v = int(e.get(attr.lower(), [b"0"])[0]) // SCALE.get(key, 1)
+        print(f"  {key:<24} {v:<8} {desc}")
+
+
+def policy_set(d, a):
+    mods = []
+    for kv in a.settings:
+        if "=" not in kv:
+            raise IdmError(f"expected key=value, got '{kv}'")
+        k, v = kv.split("=", 1)
+        if k not in POLICY_KEYS or not v.isdigit():
+            raise IdmError(f"unknown key or non-numeric value: {kv}. Keys: {', '.join(POLICY_KEYS)}")
+        attr = POLICY_KEYS[k][0]
+        mods.append((ldap.MOD_REPLACE, attr, [str(int(v) * SCALE.get(k, 1))]))
+        if k == "max-failures":
+            mods.append((ldap.MOD_REPLACE, "pwdLockout", ["TRUE" if int(v) > 0 else "FALSE"]))
+    d.modify(f"cn=default,{d.policies}", mods)
+    print("Policy updated.")
+    policy_show(d, a)
+
+
+# --------------------------------------------------------------------------- commands: backup
+def backup(d, a):
+    out = a.dir or d.c["backup_dir"]
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for n, name in ((0, "config"), (1, "data")):
+        path = os.path.join(out, f"idm-{name}-{stamp}.ldif")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            subprocess.run(["slapcat", "-n", str(n)], stdout=f, check=True)
+        print(f"Wrote {path}")
+
+
+# --------------------------------------------------------------------------- CLI
+def build_parser():
+    p = argparse.ArgumentParser(prog="idm", description="Manage the central identity server.")
+    sub = p.add_subparsers(dest="area", required=True)
+
+    u = sub.add_parser("user", help="manage users").add_subparsers(dest="cmd", required=True)
+    x = u.add_parser("add", help="create a user (prints a temporary password)")
+    x.add_argument("username"); x.add_argument("--first"); x.add_argument("--last")
+    x.add_argument("--email"); x.add_argument("--shell"); x.add_argument("--home")
+    x.add_argument("--uid", type=int); x.add_argument("--groups", help="comma-separated")
+    x.add_argument("--ssh-key", help="key text, path to .pub file, or - for stdin")
+    x.add_argument("--expires", help="account expiry date YYYY-MM-DD")
+    x.add_argument("--password-stdin", action="store_true", help="read initial password from stdin")
+    x.set_defaults(fn=user_add)
+    u.add_parser("list", help="list users").set_defaults(fn=user_list)
+    x = u.add_parser("show", help="show a user"); x.add_argument("username"); x.set_defaults(fn=user_show)
+    x = u.add_parser("mod", help="modify a user"); x.add_argument("username")
+    x.add_argument("--first"); x.add_argument("--last"); x.add_argument("--email"); x.add_argument("--shell")
+    x.add_argument("--expires"); x.add_argument("--no-expire", action="store_true"); x.set_defaults(fn=user_mod)
+    x = u.add_parser("del", help="delete a user"); x.add_argument("username")
+    x.add_argument("-y", "--yes", action="store_true"); x.set_defaults(fn=user_del)
+    x = u.add_parser("passwd", help="reset a password (user must change it at next login)")
+    x.add_argument("username"); x.add_argument("--password-stdin", action="store_true"); x.set_defaults(fn=user_passwd)
+    x = u.add_parser("lock", help="lock an account everywhere"); x.add_argument("username"); x.set_defaults(fn=user_lock)
+    x = u.add_parser("unlock", help="unlock an account (also clears failed-login lockout)")
+    x.add_argument("username"); x.set_defaults(fn=user_unlock)
+    k = u.add_parser("sshkey", help="manage a user's SSH public keys").add_subparsers(dest="kcmd", required=True)
+    x = k.add_parser("add"); x.add_argument("username"); x.add_argument("key", help="key text, .pub path, or -")
+    x.set_defaults(fn=sshkey_add)
+    x = k.add_parser("list"); x.add_argument("username"); x.set_defaults(fn=sshkey_list)
+    x = k.add_parser("del"); x.add_argument("username"); x.add_argument("index", type=int); x.set_defaults(fn=sshkey_del)
+
+    g = sub.add_parser("group", help="manage groups").add_subparsers(dest="cmd", required=True)
+    x = g.add_parser("add"); x.add_argument("name"); x.add_argument("--gid", type=int); x.add_argument("--desc")
+    x.set_defaults(fn=group_add)
+    g.add_parser("list").set_defaults(fn=group_list)
+    x = g.add_parser("show"); x.add_argument("name"); x.set_defaults(fn=group_show)
+    x = g.add_parser("del"); x.add_argument("name"); x.set_defaults(fn=group_del)
+    x = g.add_parser("addmember"); x.add_argument("group"); x.add_argument("users", nargs="+")
+    x.set_defaults(fn=group_addmember)
+    x = g.add_parser("delmember"); x.add_argument("group"); x.add_argument("users", nargs="+")
+    x.set_defaults(fn=group_delmember)
+
+    h = sub.add_parser("host", help="register client hosts").add_subparsers(dest="cmd", required=True)
+    x = h.add_parser("add", help="register a host and write its enrollment bundle")
+    x.add_argument("name"); x.add_argument("--hostgroup", required=True); x.add_argument("--out")
+    x.set_defaults(fn=host_add)
+    x = h.add_parser("rekey", help="issue a new credential + bundle"); x.add_argument("name"); x.add_argument("--out")
+    x.set_defaults(fn=host_rekey)
+    h.add_parser("list").set_defaults(fn=host_list)
+    x = h.add_parser("del"); x.add_argument("name"); x.set_defaults(fn=host_del)
+
+    sd = sub.add_parser("sudo", help="manage sudo rules").add_subparsers(dest="cmd", required=True)
+    x = sd.add_parser("add", help="e.g. idm sudo add web-restart --who %%webops --command '/usr/bin/systemctl restart nginx'")
+    x.add_argument("name"); x.add_argument("--who", action="append", required=True, help="user or %%group (repeatable)")
+    x.add_argument("--command", action="append", required=True, help="full path or ALL (repeatable)")
+    x.add_argument("--host", action="append", help="hostname or ALL (repeatable, default ALL)")
+    x.add_argument("--runas", default="root"); x.add_argument("--nopasswd", action="store_true")
+    x.add_argument("--order", type=int, default=100); x.add_argument("--desc")
+    x.set_defaults(fn=sudo_add)
+    sd.add_parser("list").set_defaults(fn=sudo_list)
+    x = sd.add_parser("del"); x.add_argument("name"); x.set_defaults(fn=sudo_del)
+
+    po = sub.add_parser("policy", help="password & lockout policy").add_subparsers(dest="cmd", required=True)
+    po.add_parser("show").set_defaults(fn=policy_show)
+    x = po.add_parser("set", help="e.g. idm policy set min-length=14 max-failures=3")
+    x.add_argument("settings", nargs="+"); x.set_defaults(fn=policy_set)
+
+    x = sub.add_parser("backup", help="dump config and data with slapcat"); x.add_argument("dir", nargs="?")
+    x.set_defaults(fn=backup)
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    if os.geteuid() != 0:
+        sys.exit("idm: must be run as root on the identity server")
+    cp = configparser.ConfigParser()
+    if not cp.read(CONF_FILE):
+        sys.exit(f"idm: {CONF_FILE} not found - run setup-server.sh first")
+    try:
+        args.fn(Directory(cp["idm"]), args)
+    except IdmError as e:
+        sys.exit(f"idm: {e}")
+    except ldap.LDAPError as e:
+        info = e.args[0] if e.args and isinstance(e.args[0], dict) else {}
+        sys.exit(f"idm: LDAP error: {info.get('desc', e)} {info.get('info', '')}".rstrip())
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
